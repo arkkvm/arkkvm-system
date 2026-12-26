@@ -1,0 +1,66 @@
+--- a/drivers/media/i2c/rk628/rk628_csi_v4l2.c
++++ b/drivers/media/i2c/rk628/rk628_csi_v4l2.c
+@@ -3491,7 +3491,45 @@
+ 	}
+ 
+ 	return count;
++}
++
++/* Explicit recovery only. Keep the current EDID and respect board polarity. */
++static ssize_t hpd_pulse_store(struct device *dev,
++			       struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct rk628_csi *csi = dev_get_drvdata(dev);
++	struct v4l2_subdev *sd = &csi->sd;
++	ssize_t ret = count;
++
++	if (!sysfs_streq(buf, "1"))
++		return -EINVAL;
++
++	mutex_lock(&csi->confctl_mutex);
++	if (!tx_5v_power_present(sd)) {
++		ret = -ENOLINK;
++		goto out;
++	}
++	if (!csi->edid_blocks_written) {
++		ret = -ENODATA;
++		goto out;
++	}
++
++	rk628_hdmirx_hpd_ctrl(sd, false);
++	msleep(200);
++	if (tx_5v_power_present(sd))
++		rk628_hdmirx_hpd_ctrl(sd, true);
++	else
++		ret = -ENOLINK;
++
++	/* Reuse normal link setup or unplug cleanup after releasing the lock. */
++	if (!csi->rk628->is_suspend)
++		mod_delayed_work(system_wq, &csi->delayed_work_enable_hotplug, 0);
++out:
++	mutex_unlock(&csi->confctl_mutex);
++	return ret;
+ }
++static DEVICE_ATTR_WO(hpd_pulse);
+ 
+ static DEVICE_ATTR_RO(audio_rate);
+ static DEVICE_ATTR_RO(audio_present);
+@@ -3795,6 +3833,9 @@
+ 	if (csi->cec_enable)
+ 		csi->cec = rk628_hdmirx_cec_register(rk628);
+ 
++	if (device_create_file(csi->classdev, &dev_attr_hpd_pulse))
++		v4l2_warn(sd, "could not expose HPD recovery control\n");
++
+ 	v4l2_info(sd, "%s found @ 0x%x (%s)\n", client->name,
+ 		  client->addr << 1, client->adapter->name);
+ 
+@@ -3825,6 +3866,7 @@
+ 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
+ 	struct rk628_csi *csi = to_csi(sd);
+ 
++	device_remove_file(csi->classdev, &dev_attr_hpd_pulse);
+ 	if (csi->hdmirx_irq)
+ 		disable_irq(csi->hdmirx_irq);
+ 	if (csi->plugin_irq)
